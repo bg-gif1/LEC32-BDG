@@ -93,13 +93,6 @@ static void DetachExternalJitDebuggerIfNeeded() {
 extern "C" {
 #endif
 
-static GuestVmEpochParticipant *
-CurrentGuestVmEpochParticipant() {
-    return nativeGuestRuntime != nullptr
-        ? &nativeGuestRuntime->vmEpochParticipant
-        : &mainGuestVmParticipant;
-}
-
 static Dynarmic::HaltReason RunGuestJit(
         Dynarmic::A32::Jit *jit) {
     for (;;) {

@@ -726,8 +726,9 @@ static void *RunNativeGuestThread(void *opaque) {
         {
             std::lock_guard<std::recursive_mutex> lock(
                 guestThreadMutex);
+            const gdb_thread_id_t retiredId = start->debuggerId;
             if (GuestThreadContext *thread =
-                    FindGuestThread(start->debuggerId, false)) {
+                    FindGuestThread(retiredId, false)) {
                 leftoverPort = thread->threadPort;
                 retirementFreeAddress =
                     thread->retirementFreeAddress;
@@ -740,6 +741,14 @@ static void *RunNativeGuestThread(void *opaque) {
                 thread->runnable = false;
                 thread->savedValid = false;
                 thread->nativeJit = nullptr;
+                if (retiredId != 1) {
+                    guestThreads.erase(std::remove_if(
+                        guestThreads.begin(), guestThreads.end(),
+                        [retiredId](const GuestThreadContext &candidate) {
+                            return !candidate.alive &&
+                                candidate.debuggerId == retiredId;
+                        }), guestThreads.end());
+                }
             }
         }
         NativeDebuggerTransferStopOwner(
@@ -1585,7 +1594,10 @@ bool HandleGuestThreadTransition() {
             return false;
         }
 
-        if (!guestThreadCurrentRetiring) {
+        const gdb_thread_id_t previousThreadId = guestCurrentThreadId;
+        const gdb_thread_id_t nextThreadId = next->debuggerId;
+        const bool retiringPrevious = guestThreadCurrentRetiring;
+        if (!retiringPrevious) {
             SaveGuestContext(current->saved);
             current->savedValid = true;
         } else {
@@ -1597,11 +1609,19 @@ bool HandleGuestThreadTransition() {
             current->retirementFreeSize = 0;
         }
         LoadGuestContext(next->saved);
+        if (retiringPrevious && previousThreadId != 1) {
+            guestThreads.erase(std::remove_if(
+                guestThreads.begin(), guestThreads.end(),
+                [previousThreadId](const GuestThreadContext &candidate) {
+                    return !candidate.alive &&
+                        candidate.debuggerId == previousThreadId;
+                }), guestThreads.end());
+        }
         THREAD_TRACE(
             "LC32: switched guest-thread %llu -> %llu pc=0x%x\n",
-            guestCurrentThreadId, next->debuggerId,
+            previousThreadId, nextThreadId,
             threadHandle.jit->Regs()[Reg::PC]);
-        guestCurrentThreadId = next->debuggerId;
+        guestCurrentThreadId = nextThreadId;
         guestThreadRotationRequested = false;
         guestThreadCurrentRetiring = false;
     }

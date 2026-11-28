@@ -1712,12 +1712,37 @@ struct StagedClientArray {
     std::vector<uint8_t> bytes;
 };
 
+constexpr size_t kRetainedClientStagingCapacity = 1024u * 1024u;
+
+thread_local std::vector<StagedClientArray> threadStagedClientArrays;
+thread_local std::vector<uint8_t> threadStagedIndices;
+
+void TrimRetainedClientStagingBuffers(
+        std::vector<StagedClientArray> &staged,
+        std::vector<uint8_t> *indices = nullptr) {
+    if(indices && indices->capacity() > kRetainedClientStagingCapacity) {
+        std::vector<uint8_t>().swap(*indices);
+    }
+    for(StagedClientArray &entry : staged) {
+        if(entry.bytes.capacity() > kRetainedClientStagingCapacity) {
+            std::vector<uint8_t>().swap(entry.bytes);
+        }
+    }
+    if(staged.size() > 32) {
+        staged.resize(32);
+        staged.shrink_to_fit();
+    }
+}
+
 bool StageClientArrays(size_t maximumIndex, size_t instanceCount,
                        std::vector<StagedClientArray> &staged) {
-    std::vector<ClientArrayDescriptor> descriptors = EnabledClientArrays();
-    staged.clear();
-    staged.reserve(descriptors.size());
-    for(const ClientArrayDescriptor &descriptor : descriptors) {
+    thread_local std::vector<ClientArrayDescriptor> descriptors;
+    descriptors = EnabledClientArrays();
+    if(staged.size() < descriptors.size()) {
+        staged.resize(descriptors.size());
+    }
+    for(size_t i = 0; i < descriptors.size(); ++i) {
+        const ClientArrayDescriptor &descriptor = descriptors[i];
         const size_t descriptorMaximum =
             descriptor.kind == ClientArrayKind::VertexAttrib &&
                     descriptor.divisor
@@ -1726,21 +1751,22 @@ bool StageClientArrays(size_t maximumIndex, size_t instanceCount,
         size_t byteCount;
         if(!ClientArrayByteCount(descriptor, descriptorMaximum, byteCount))
             return false;
-        staged.push_back({descriptor, {}});
+        staged[i].descriptor = descriptor;
         if(!ReadGuestBytes(descriptor.guestPointer, byteCount,
-                           staged.back().bytes)) {
+                           staged[i].bytes)) {
             return false;
         }
     }
 
-    if(staged.empty()) return true;
+    if(descriptors.empty()) return true;
 
     GLint savedBinding = 0;
     GLint savedClientActiveTexture = GL_TEXTURE0;
     bool changedClientActiveTexture = false;
     glGetIntegerv(GL_ARRAY_BUFFER_BINDING, &savedBinding);
     glBindBuffer(GL_ARRAY_BUFFER, 0);
-    for(const StagedClientArray &array : staged) {
+    for(size_t i = 0; i < descriptors.size(); ++i) {
+        const StagedClientArray &array = staged[i];
         const ClientArrayDescriptor &descriptor = array.descriptor;
         const GLvoid *pointer = array.bytes.data();
         switch(descriptor.kind) {
@@ -2684,9 +2710,10 @@ extern "C" uint32_t LC32_OpenGLES_Dispatch(uint32_t opcode,
             }
             const size_t maximumIndex = static_cast<size_t>(first) +
                 static_cast<size_t>(count) - 1;
-            std::vector<StagedClientArray> staged;
-            if(!StageClientArrays(maximumIndex, staged)) return 0;
+            if(!StageClientArrays(maximumIndex, threadStagedClientArrays))
+                return 0;
             glDrawArrays(U(0), first, count);
+            TrimRetainedClientStagingBuffers(threadStagedClientArrays);
             return 0;
         }
         case LC32OpenGLESOpDrawArraysInstancedEXT: {
@@ -2704,10 +2731,11 @@ extern "C" uint32_t LC32_OpenGLES_Dispatch(uint32_t opcode,
             }
             const size_t maximumIndex = static_cast<size_t>(first) +
                 static_cast<size_t>(count) - 1;
-            std::vector<StagedClientArray> staged;
             if(!StageClientArrays(maximumIndex,
-                    static_cast<size_t>(instanceCount), staged)) return 0;
+                    static_cast<size_t>(instanceCount),
+                    threadStagedClientArrays)) return 0;
             glDrawArraysInstancedEXT(U(0), first, count, instanceCount);
+            TrimRetainedClientStagingBuffers(threadStagedClientArrays);
             return 0;
         }
         case LC32OpenGLESOpEnable: REQUIRE(1); glEnable(U(0)); return 0;
@@ -4569,21 +4597,24 @@ extern "C" uint32_t LC32_OpenGLES_Dispatch(uint32_t opcode,
                 SetBridgeError(GL_INVALID_ENUM);
                 return 0;
             }
-            std::vector<uint8_t> indices;
-            if(!ReadGuestBytes(U(3), count, indices)) return 0;
+            if(!ReadGuestBytes(U(3), count, threadStagedIndices)) return 0;
             if(I(1) == 0) {
                 glDrawElements(U(0), I(1), U(2), nullptr);
+                TrimRetainedClientStagingBuffers(
+                    threadStagedClientArrays, &threadStagedIndices);
                 return 0;
             }
             size_t maximumIndex;
             bool hasIndex;
-            if(!MaximumIndex(U(2), indices, maximumIndex, hasIndex)) {
+            if(!MaximumIndex(U(2), threadStagedIndices, maximumIndex, hasIndex)) {
                 SetBridgeError(GL_INVALID_ENUM);
                 return 0;
             }
-            std::vector<StagedClientArray> staged;
-            if(hasIndex && !StageClientArrays(maximumIndex, staged)) return 0;
-            glDrawElements(U(0), I(1), U(2), indices.data());
+            if(hasIndex && !StageClientArrays(
+                    maximumIndex, threadStagedClientArrays)) return 0;
+            glDrawElements(U(0), I(1), U(2), threadStagedIndices.data());
+            TrimRetainedClientStagingBuffers(
+                threadStagedClientArrays, &threadStagedIndices);
             return 0;
         }
         case LC32OpenGLESOpDrawElementsInstancedEXT: {
@@ -4621,19 +4652,20 @@ extern "C" uint32_t LC32_OpenGLES_Dispatch(uint32_t opcode,
                 SetBridgeError(!elementSize ? GL_INVALID_ENUM : GL_INVALID_VALUE);
                 return 0;
             }
-            std::vector<uint8_t> indices;
-            if(!ReadGuestBytes(U(3), byteCount, indices)) return 0;
+            if(!ReadGuestBytes(U(3), byteCount, threadStagedIndices)) return 0;
             size_t maximumIndex;
             bool hasIndex;
-            if(!MaximumIndex(U(2), indices, maximumIndex, hasIndex)) {
+            if(!MaximumIndex(U(2), threadStagedIndices, maximumIndex, hasIndex)) {
                 SetBridgeError(GL_INVALID_ENUM);
                 return 0;
             }
-            std::vector<StagedClientArray> staged;
             if(hasIndex && !StageClientArrays(maximumIndex,
-                    static_cast<size_t>(instanceCount), staged)) return 0;
-            glDrawElementsInstancedEXT(U(0), count, U(2), indices.data(),
-                instanceCount);
+                    static_cast<size_t>(instanceCount),
+                    threadStagedClientArrays)) return 0;
+            glDrawElementsInstancedEXT(U(0), count, U(2),
+                threadStagedIndices.data(), instanceCount);
+            TrimRetainedClientStagingBuffers(
+                threadStagedClientArrays, &threadStagedIndices);
             return 0;
         }
         case LC32OpenGLESOpVertexAttribPointer: {

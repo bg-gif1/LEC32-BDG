@@ -446,6 +446,8 @@ bool Dynarmic_guest_host_call_quiescence_begin() {
         registersQuiescent =
             slot->hostRegistersQuiescent;
     }
+    (void)GuestVmEpochQuiescenceBegin(
+        CurrentGuestVmEpochParticipant());
     if (registersQuiescent) {
         NativeDebuggerParkQuiescentHostCall();
     }
@@ -473,6 +475,12 @@ void Dynarmic_guest_host_call_quiescence_end() {
         /* Copyout after the native call belongs to an open guest epoch. */
         (void)NativeDebuggerResumeQuiescentHostCall(true);
     }
+    GuestVmEpochParticipant *epochParticipant =
+        CurrentGuestVmEpochParticipant();
+    GuestVmEpochQuiescenceEnd(
+        epochParticipant,
+        epochParticipant != nullptr
+            ? epochParticipant->topFrame : nullptr);
     {
         auto lock = LockUnsuspendedGuestRegisters(*slot);
         assert(slot->hostCallQuiescenceDepth != 0);

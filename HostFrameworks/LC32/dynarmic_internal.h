@@ -143,9 +143,14 @@ enum class NativeLifecycleState : uint8_t {
     Destroyed,
 };
 
-struct GuestVmEpochParticipant {
+struct GuestVmEpochFrame {
+    GuestVmEpochFrame *previous = nullptr;
     uint64_t epoch = 0;
-    size_t activeDepth = 0;
+    size_t quiescenceDepth = 0;
+};
+
+struct GuestVmEpochParticipant {
+    GuestVmEpochFrame *topFrame = nullptr;
     bool registered = false;
 };
 
@@ -163,6 +168,21 @@ public:
 
 private:
     GuestVmEpochParticipant *participant;
+    GuestVmEpochFrame frame;
+};
+
+class GuestVmEpochQuiescenceScope {
+public:
+    GuestVmEpochQuiescenceScope();
+    ~GuestVmEpochQuiescenceScope();
+    GuestVmEpochQuiescenceScope(
+        const GuestVmEpochQuiescenceScope &) = delete;
+    GuestVmEpochQuiescenceScope &operator=(
+        const GuestVmEpochQuiescenceScope &) = delete;
+
+private:
+    GuestVmEpochParticipant *participant = nullptr;
+    GuestVmEpochFrame *frame = nullptr;
 };
 
 struct GuestStopRequest {
@@ -260,6 +280,12 @@ void SetPendingGuestCrashMessage(const char *format, ...);
 void SetPendingGuestCrashMessageIfEmpty(const char *format, ...);
 void RegisterGuestVmEpochParticipant(GuestVmEpochParticipant *participant);
 void UnregisterGuestVmEpochParticipant(GuestVmEpochParticipant *participant);
+GuestVmEpochParticipant *CurrentGuestVmEpochParticipant();
+GuestVmEpochFrame *GuestVmEpochQuiescenceBegin(
+    GuestVmEpochParticipant *participant);
+void GuestVmEpochQuiescenceEnd(
+    GuestVmEpochParticipant *participant,
+    GuestVmEpochFrame *frame);
 void RetireMemoryBacking(t_memory_backing backing);
 bool NativeGuestThreadsEnabled();
 int NormalizeGuestStopSignal(int signal);
@@ -392,6 +418,7 @@ Result debugger_aware_host_wait(
         Function &&function, Result interruptedResult) {
     if (!guestDebuggerEnabled.load(std::memory_order_acquire) &&
             !NativeGuestThreadsEnabled()) {
+        GuestVmEpochQuiescenceScope epochQuiescence;
         return function();
     }
 
@@ -447,7 +474,11 @@ Result debugger_aware_host_wait(
         return interruptedResult;
     }
 
-    Result result = function();
+    Result result;
+    {
+        GuestVmEpochQuiescenceScope epochQuiescence;
+        result = function();
+    }
     finishCall();
     if (stopRequested()) {
         (void)NativeThreadStatePauseHostWaitIfNeeded();

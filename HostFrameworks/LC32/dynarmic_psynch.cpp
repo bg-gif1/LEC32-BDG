@@ -333,14 +333,17 @@ static u32 WaitNativeGuestThread(
                 guestProcessExitRequested.load(
                     std::memory_order_acquire);
         };
-        if (hasConditionTimeout) {
-            if (!waiter->condition.wait_until(
-                    lock, deadline, wakePredicate)) {
-                timedOut = true;
-                break;
+        {
+            GuestVmEpochQuiescenceScope epochQuiescence;
+            if (hasConditionTimeout) {
+                if (!waiter->condition.wait_until(
+                        lock, deadline, wakePredicate)) {
+                    timedOut = true;
+                    break;
+                }
+            } else {
+                waiter->condition.wait(lock, wakePredicate);
             }
-        } else {
-            waiter->condition.wait(lock, wakePredicate);
         }
         if (waiter->signaled) {
             break;
@@ -866,20 +869,10 @@ u32 GuestUlockWait(
         auto deadline = std::chrono::steady_clock::now() +
             std::chrono::microseconds(timeout);
         while (!waiter->signaled) {
-            if (timeout == 0) {
-                waiter->condition.wait(lock, [&] {
-                    return waiter->signaled ||
-                        NativeThreadStatePauseRequestedForCurrent() ||
-                        debuggerAllStopRequested.load(
-                            std::memory_order_acquire) ||
-                        nativeShutdownRequested.load(
-                            std::memory_order_acquire) ||
-                        guestProcessExitRequested.load(
-                            std::memory_order_acquire);
-                });
-            } else {
-                woke = waiter->condition.wait_until(
-                    lock, deadline, [&] {
+            {
+                GuestVmEpochQuiescenceScope epochQuiescence;
+                if (timeout == 0) {
+                    waiter->condition.wait(lock, [&] {
                         return waiter->signaled ||
                             NativeThreadStatePauseRequestedForCurrent() ||
                             debuggerAllStopRequested.load(
@@ -889,8 +882,21 @@ u32 GuestUlockWait(
                             guestProcessExitRequested.load(
                                 std::memory_order_acquire);
                     });
-                if (!woke) {
-                    break;
+                } else {
+                    woke = waiter->condition.wait_until(
+                        lock, deadline, [&] {
+                            return waiter->signaled ||
+                                NativeThreadStatePauseRequestedForCurrent() ||
+                                debuggerAllStopRequested.load(
+                                    std::memory_order_acquire) ||
+                                nativeShutdownRequested.load(
+                                    std::memory_order_acquire) ||
+                                guestProcessExitRequested.load(
+                                    std::memory_order_acquire);
+                        });
+                    if (!woke) {
+                        break;
+                    }
                 }
             }
             if (waiter->signaled) {

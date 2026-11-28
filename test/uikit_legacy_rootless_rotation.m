@@ -31,6 +31,24 @@ UIViewController *LC32NativeLegacyRotationContentController(UIViewController *co
         return ((RootlessRotationCanvasController *)controller).guestContentController;
     return controller;
 }
+BOOL LC32NativeLegacyRotationForwardsCallbacks(UIViewController *controller) {
+    (void)controller;
+    return YES;
+}
+BOOL LC32NativeLegacyRotationIsSyntheticRoot(UIViewController *controller) {
+    (void)controller;
+    return NO;
+}
+UIInterfaceOrientation LC32NativeLegacyRotationRequestedOrientation(void) {
+    return UIInterfaceOrientationUnknown;
+}
+void LC32NativeLegacyRotationDidAcceptOrientation(
+        UIWindow *window, UIViewController *controller,
+        UIInterfaceOrientation orientation) {
+    (void)window;
+    (void)controller;
+    (void)orientation;
+}
 
 static int failures;
 static unsigned legacyQueries;

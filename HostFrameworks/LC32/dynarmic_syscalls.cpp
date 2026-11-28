@@ -391,6 +391,7 @@ static mach_msg_return_t debugger_aware_mach_msg(
     if ((option & (MACH_SEND_MSG | MACH_RCV_MSG)) == 0 ||
             (!guestDebuggerEnabled.load(std::memory_order_relaxed) &&
              !NativeGuestThreadsEnabled())) {
+        GuestVmEpochQuiescenceScope epochQuiescence;
         return mach_msg(msg, option, send_size, rcv_size, rcv_name,
             timeout, notify);
     }
@@ -464,9 +465,12 @@ static mach_msg_return_t debugger_aware_mach_msg(
         hostOption |= MACH_RCV_INTERRUPT;
     }
 
-    const mach_msg_return_t result =
-        mach_msg(msg, hostOption, send_size, rcv_size, rcv_name, timeout,
-            notify);
+    mach_msg_return_t result;
+    {
+        GuestVmEpochQuiescenceScope epochQuiescence;
+        result = mach_msg(msg, hostOption, send_size, rcv_size, rcv_name,
+            timeout, notify);
+    }
     finishCall();
     if (stopRequested()) {
         (void)NativeThreadStatePauseHostWaitIfNeeded();

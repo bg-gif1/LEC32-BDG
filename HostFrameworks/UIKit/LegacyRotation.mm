@@ -156,7 +156,7 @@ UIViewController *BackingContentController(UIViewController *controller) {
 UIViewController *ControllerForWindow(UIWindow *window, bool forBacking = false) {
     if(!window) return nil;
     UIViewController *root = NativeRoot(window);
-    if(root) {
+    if(root && !LC32NativeLegacyRotationIsSyntheticRoot(root)) {
         if(NativePresented(root) && !forBacking) return nil;
         root = LC32NativeLegacyRotationContentController(root);
         if(!root) return nil; // The native canvas is installed before its guest.
@@ -210,6 +210,14 @@ NSArray *DeclaredOrientationNames() {
     return [names isKindOfClass:NSArray.class] ? names : nil;
 }
 
+bool HasExplicitDeclaredOrientations() {
+    for(id name in DeclaredOrientationNames()) {
+        if(OrientationBit(OrientationNamed(name))) return true;
+    }
+    return OrientationBit(OrientationNamed(
+        NSBundle.mainBundle.infoDictionary[@"UIInterfaceOrientation"])) != 0;
+}
+
 UIInterfaceOrientationMask DeclaredOrientations() {
     UIInterfaceOrientationMask mask = 0;
     for(id name in DeclaredOrientationNames()) mask |= OrientationBit(OrientationNamed(name));
@@ -217,12 +225,28 @@ UIInterfaceOrientationMask DeclaredOrientations() {
         mask = OrientationBit(OrientationNamed(
             NSBundle.mainBundle.infoDictionary[@"UIInterfaceOrientation"]));
     }
-    return mask ?: UIInterfaceOrientationMaskAllButUpsideDown;
+    if(mask) return mask;
+    return UIDevice.currentDevice.userInterfaceIdiom == UIUserInterfaceIdiomPad
+        ? UIInterfaceOrientationMaskAll
+        : UIInterfaceOrientationMaskAllButUpsideDown;
 }
 
-UIInterfaceOrientation PreferredOrientation() {
+UIInterfaceOrientation PreferredOrientationForWindow(UIWindow *window) {
     UIInterfaceOrientationMask mask = DeclaredOrientations();
-    UIInterfaceOrientation current = UIApplication.sharedApplication.statusBarOrientation;
+    UIInterfaceOrientation current = LC32NativeLegacyRotationRequestedOrientation();
+    if(OrientationBit(current) & mask) return current;
+    if(window && window.windowScene) {
+        UIWindowScene *scene = window.windowScene;
+        if(@available(iOS 26.0, *)) {
+            current = scene.effectiveGeometry.interfaceOrientation;
+        } else {
+            current = scene.interfaceOrientation;
+        }
+        if(OrientationBit(current) & mask) return current;
+    }
+    current = (UIInterfaceOrientation)UIDevice.currentDevice.orientation;
+    if(OrientationBit(current) & mask) return current;
+    current = UIApplication.sharedApplication.statusBarOrientation;
     if(OrientationBit(current) & mask) return current;
     current = OrientationNamed(NSBundle.mainBundle.infoDictionary[@"UIInterfaceOrientation"]);
     if(OrientationBit(current) & mask) return current;
@@ -231,6 +255,10 @@ UIInterfaceOrientation PreferredOrientation() {
         if(OrientationBit(current) & mask) return current;
     }
     return UIInterfaceOrientationPortrait;
+}
+
+UIInterfaceOrientation PreferredOrientation() {
+    return PreferredOrientationForWindow(UIApplication.sharedApplication.keyWindow);
 }
 
 struct RotationRequest {
@@ -268,24 +296,55 @@ void UpdateWindow(UIWindow *window, UIInterfaceOrientation orientation,
     LC32LegacyRotationState *state = WindowState(window);
     const bool initializing = state.initializedController != controller;
     if(initialOnly && !initializing) return;
+    UIViewController *nativeRoot = NativeRoot(window);
+    if(LC32NativeLegacyRotationIsSyntheticRoot(nativeRoot)) nativeRoot = nil;
     // Rootless legacy windows have no native rotation client yet. Once one is
     // registered, respect UIKit's presentation and rotation-lock decisions.
-    if(NativeRoot(window) && nativeRotationQuery) {
+    if(nativeRoot && nativeRotationQuery) {
         BOOL disabled = NO;
         if(!nativeRotationQuery(window,
                 sel_registerName("_shouldAutorotateToInterfaceOrientation:checkForDismissal:isRotationDisabled:"),
                 orientation, YES, &disabled) || disabled) return;
     }
 
-    BOOL accepted = !UsesLegacyRotationPolicy(object_getClass(controller)) ||
-        QueryRotation(window, controller, orientation);
+    const bool usesLegacyPolicy = UsesLegacyRotationPolicy(object_getClass(controller));
+    BOOL accepted = !usesLegacyPolicy || QueryRotation(window, controller, orientation);
+    if(!accepted && initializing && usesLegacyPolicy &&
+            !HasExplicitDeclaredOrientations()) {
+        /* Bundles like Plants vs. Zombies HD 1.0.5 omit Info.plist orientation
+         * keys and restrict orientation solely via shouldAutorotate...; if the
+         * launching scene was portrait, probe device and landscape candidates
+         * so the window and scene synchronize to the accepted game axis. */
+        const UIInterfaceOrientation candidates[] = {
+            (UIInterfaceOrientation)UIDevice.currentDevice.orientation,
+            UIInterfaceOrientationLandscapeRight,
+            UIInterfaceOrientationLandscapeLeft,
+            UIInterfaceOrientationPortrait,
+            UIInterfaceOrientationPortraitUpsideDown,
+        };
+        for(UIInterfaceOrientation candidate : candidates) {
+            if(candidate == orientation ||
+                    !(OrientationBit(candidate) & DeclaredOrientations())) {
+                continue;
+            }
+            if(QueryRotation(window, controller, candidate)) {
+                orientation = candidate;
+                accepted = YES;
+                break;
+            }
+        }
+    }
     if(ControllerForWindow(window, true) != controller) return;
     state.initializedController = controller;
-    if(!NativeRoot(window)) {
+    if(!nativeRoot) {
         // A direct-window renderer owns its view hierarchy and may perform the
         // requested turn on its next repaint. Autopromoting it with the modern
         // root setter resizes its view/backing store before that repaint.
         // Keep it rootless and restore only the window's backing coordinates.
+        if(accepted) {
+            LC32NativeLegacyRotationDidAcceptOrientation(
+                window, controller, orientation);
+        }
         ((void (*)(id, SEL))objc_msgSend)(window, sel_registerName("_updateTransformLayer"));
         return;
     }
@@ -295,6 +354,7 @@ void UpdateWindow(UIWindow *window, UIInterfaceOrientation orientation,
         ((void (*)(id, SEL))objc_msgSend)(window, sel_registerName("_updateTransformLayer"));
         return;
     }
+    LC32NativeLegacyRotationDidAcceptOrientation(window, controller, orientation);
     RotationRequest request{window, controller, orientation, accepted, activeRequest};
     activeRequest = &request;
     @try {
@@ -307,9 +367,14 @@ void UpdateWindow(UIWindow *window, UIInterfaceOrientation orientation,
             // game attaches its controller. UIKit then only lays out the new
             // client, without a will/did pair. Supply that initial lifecycle
             // before the next guest frame can perform a competing manual turn.
-            // Native containers already dispatch their children's lifecycle.
+            // Native containers already dispatch their children's lifecycle,
+            // while pre-rootViewController preserved portrait canvases never
+            // received root-window will/did callbacks on legacy iOS.
             SEL current = sel_registerName("interfaceOrientation");
-            bool initialSync = initializing && RegisteredClass(object_getClass(controller)) &&
+            const bool forwardsCallbacks =
+                LC32NativeLegacyRotationForwardsCallbacks(nativeRoot);
+            bool initialSync = initializing && forwardsCallbacks &&
+                RegisteredClass(object_getClass(controller)) &&
                 ((UIInterfaceOrientation (*)(id, SEL))objc_msgSend)(window, current) == orientation;
             if(initialSync) [controller willRotateToInterfaceOrientation:orientation duration:0];
             ((void (*)(id, SEL, UIInterfaceOrientation, NSTimeInterval, BOOL))objc_msgSend)(
@@ -330,7 +395,11 @@ void UpdateWindows(UIInterfaceOrientation orientation, bool initialOnly) {
         UIWindow *window = view ? NativeWindow(view) : nil;
         if(window) [windows addObject:window];
     }
-    for(UIWindow *window in windows) UpdateWindow(window, orientation, initialOnly);
+    for(UIWindow *window in windows) {
+        const UIInterfaceOrientation target = initialOnly
+            ? PreferredOrientationForWindow(window) : orientation;
+        UpdateWindow(window, target, initialOnly);
+    }
 }
 
 void Swizzle(Class cls, SEL original, SEL replacement) {
@@ -379,6 +448,11 @@ extern "C" void LC32FinishNativeLegacyRotationStartup(void) {
     UpdateWindows(PreferredOrientation(), true);
 }
 
+extern "C" void LC32NativeLegacyRotationSyncWindow(UIWindow *window) {
+    if(!LC32NativeLegacyRotationEnabled() || !startupFinished || !window) return;
+    UpdateWindow(window, PreferredOrientationForWindow(window), true);
+}
+
 @interface UIViewController (LC32NativeLegacyRotation)
 - (void)lc32_rotationViewDidMoveToWindow:(UIWindow *)window shouldAppearOrDisappear:(BOOL)appear;
 - (void)lc32_rotationWindow:(UIWindow *)window willRotateToInterfaceOrientation:(UIInterfaceOrientation)orientation
@@ -402,13 +476,14 @@ extern "C" void LC32FinishNativeLegacyRotationStartup(void) {
         UIWindow *target = pendingWindow;
         if(controller && target &&
                 BackingContentController(ControllerForWindow(target, true)) == controller)
-            UpdateWindow(target, PreferredOrientation(), true);
+            UpdateWindow(target, PreferredOrientationForWindow(target), true);
     });
 }
 
 - (void)lc32_rotationWindow:(UIWindow *)window willRotateToInterfaceOrientation:(UIInterfaceOrientation)orientation
         duration:(NSTimeInterval)duration newSize:(CGSize)size {
     [self lc32_rotationWindow:window willRotateToInterfaceOrientation:orientation duration:duration newSize:size];
+    if(!LC32NativeLegacyRotationForwardsCallbacks(self)) return;
     UIViewController *controller = LC32NativeLegacyRotationContentController(self);
     if(RegisteredClass(object_getClass(controller)) && startupFinished && LC32NativeLegacyRotationCanCallGuest())
         [controller willRotateToInterfaceOrientation:orientation duration:duration];
@@ -417,6 +492,7 @@ extern "C" void LC32FinishNativeLegacyRotationStartup(void) {
 - (void)lc32_rotationWindow:(UIWindow *)window didRotateFromInterfaceOrientation:(UIInterfaceOrientation)orientation
         oldSize:(CGSize)size {
     [self lc32_rotationWindow:window didRotateFromInterfaceOrientation:orientation oldSize:size];
+    if(!LC32NativeLegacyRotationForwardsCallbacks(self)) return;
     UIViewController *controller = LC32NativeLegacyRotationContentController(self);
     if(RegisteredClass(object_getClass(controller)) && startupFinished && LC32NativeLegacyRotationCanCallGuest())
         [controller didRotateFromInterfaceOrientation:orientation];
@@ -459,8 +535,10 @@ extern "C" void LC32FinishNativeLegacyRotationStartup(void) {
     // transform afterwards, including a same-orientation scene-size change.
     // Old-policy rootless controllers retain their renderer-owned turn
     // lifecycle. Controllers without that policy only need backing updates.
+    UIViewController *nativeRoot = NativeRoot(self);
+    if(LC32NativeLegacyRotationIsSyntheticRoot(nativeRoot)) nativeRoot = nil;
     UIViewController *backingController = ControllerForWindow(self, true);
-    BOOL legacy = backingController && (NativeRoot(self) ||
+    BOOL legacy = backingController && (nativeRoot ||
         !UsesLegacyRotationPolicy(object_getClass(backingController)));
     SEL refresh = sel_registerName("_updateTransformLayer");
     if(legacy) ((void (*)(id, SEL))objc_msgSend)(self, refresh);
@@ -565,4 +643,5 @@ extern "C" void LC32FinishNativeLegacyRotationStartup(void) {
 extern "C" bool LC32NativeLegacyRotationEnabled(void) { return false; }
 extern "C" void LC32PrepareNativeLegacyRotationClass(Class) {}
 extern "C" void LC32FinishNativeLegacyRotationStartup(void) {}
+extern "C" void LC32NativeLegacyRotationSyncWindow(UIWindow *) {}
 #endif // LC32_UIKIT_COMPATIBILITY

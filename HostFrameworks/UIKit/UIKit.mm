@@ -392,15 +392,15 @@ const LC32GuestUIKitPolicy& LC32GuestInterfacePolicy(void) {
         if(![orientationNames isKindOfClass:NSArray.class]) {
             orientationNames = info[@"UISupportedInterfaceOrientations"];
         }
-        const bool hasSupportedOrientationArray =
-            [orientationNames isKindOfClass:NSArray.class];
-
         UIInterfaceOrientationMask declared = 0;
-        for(id value in orientationNames) {
-            if(![value isKindOfClass:NSString.class]) continue;
-            declared |= LC32MaskForInterfaceOrientation(
-                LC32InterfaceOrientationFromName(value));
+        if([orientationNames isKindOfClass:NSArray.class]) {
+            for(id value in orientationNames) {
+                if(![value isKindOfClass:NSString.class]) continue;
+                declared |= LC32MaskForInterfaceOrientation(
+                    LC32InterfaceOrientationFromName(value));
+            }
         }
+        const bool hasSupportedOrientationArray = declared != 0;
 
         const UIInterfaceOrientation preferred =
             LC32InterfaceOrientationFromName(info[@"UIInterfaceOrientation"]);
@@ -411,7 +411,11 @@ const LC32GuestUIKitPolicy& LC32GuestInterfacePolicy(void) {
         if(!declared && usesLegacyInitialOrientation) {
             declared = preferredMask;
         }
-        if(!declared) declared = UIInterfaceOrientationMaskPortrait;
+        if(!declared) {
+            declared = usesIPadPolicy
+                ? UIInterfaceOrientationMaskAll
+                : UIInterfaceOrientationMaskPortrait;
+        }
 
         policy.declaredOrientations = declared;
         policy.preferredOrientation =
@@ -431,7 +435,10 @@ const LC32GuestUIKitPolicy& LC32GuestInterfacePolicy(void) {
 
 void LC32CacheSettledLegacyOrientation(
         id object, UIInterfaceOrientation orientation) {
-    if(!object || !LC32GuestInterfacePolicy().usesLegacyInitialOrientation ||
+    const LC32GuestUIKitPolicy &policy = LC32GuestInterfacePolicy();
+    if(!object ||
+            (!policy.usesLegacyInitialOrientation &&
+             policy.hasExplicitOrientationPolicy) ||
             !LC32MaskForInterfaceOrientation(orientation)) {
         return;
     }
@@ -441,7 +448,9 @@ void LC32CacheSettledLegacyOrientation(
 
 UIInterfaceOrientation LC32SettledLegacyOrientation(
         id object, UIInterfaceOrientationMask mask) {
-    if(!LC32GuestInterfacePolicy().usesLegacyInitialOrientation) {
+    const LC32GuestUIKitPolicy &policy = LC32GuestInterfacePolicy();
+    if(!policy.usesLegacyInitialOrientation &&
+            policy.hasExplicitOrientationPolicy) {
         return UIInterfaceOrientationUnknown;
     }
     NSNumber *cached = object ? objc_getAssociatedObject(
@@ -1293,7 +1302,18 @@ void LC32PreserveRootlessRendererAutoresizing(
     for(CALayer *layer in windowLayer.sublayers) {
         if(!LC32FindLegacyNestedPortraitRenderer(layer, rendererClass,
                 expectedPortraitSize, true, 0, remainingLayers, renderer)) {
-            return;
+            renderer = nil;
+            break;
+        }
+    }
+    if(!renderer && usesIPadCanvas) {
+        remainingLayers = 1024;
+        for(CALayer *layer in windowLayer.sublayers) {
+            if(!LC32FindLegacyNestedPortraitRenderer(layer, rendererClass,
+                    CGSizeMake(1024, 768), true, 0, remainingLayers,
+                    renderer)) {
+                return;
+            }
         }
     }
     if(!renderer) return;
@@ -1426,7 +1446,8 @@ void LC32FitRootlessWindowPlacement(UIWindow *window, CALayer *layer) {
     const bool isIPadPortraitWindow = rootlessIPad &&
         CGRectEqualToRect(bounds, CGRectMake(0, 0, 768, 1024)) &&
         CATransform3DIsIdentity(layer.sublayerTransform);
-    if(LC32ObjectUsesGuestClass(window) || !window.windowScene ||
+    if((!rootlessIPad && LC32ObjectUsesGuestClass(window)) ||
+            !window.windowScene ||
             (!isPhoneLandscapeWindow && !isIPadLandscapeWindow &&
              !isIPadPortraitWindow) ||
             !CGPointEqualToPoint(anchor, CGPointMake(0.5, 0.5))) {
@@ -1442,8 +1463,16 @@ void LC32FitRootlessWindowPlacement(UIWindow *window, CALayer *layer) {
     CGFloat angle = 0;
     bool expectLandscapeViewport = true;
     if(isIPadPortraitWindow) {
-        const UIInterfaceOrientation orientation = LC32LegacyTargetOrientation(
+        UIInterfaceOrientation orientation = LC32LegacyTargetOrientation(
             LC32NativeWindowRootViewController(window));
+        const UIInterfaceOrientation sceneOrientation =
+            LC32WindowSceneOrientation(window, CGRectZero);
+        if(!LC32MaskForInterfaceOrientation(
+                (UIInterfaceOrientation)LC32LegacyRequestedOrientation.load(
+                    std::memory_order_relaxed)) &&
+                UIInterfaceOrientationIsLandscape(sceneOrientation)) {
+            orientation = sceneOrientation;
+        }
         switch(orientation) {
             case UIInterfaceOrientationLandscapeLeft:
                 angle = M_PI_2;
@@ -1494,8 +1523,19 @@ void LC32FitRootlessWindowPlacement(UIWindow *window, CALayer *layer) {
     const CGFloat turnedWidth = fabs(turnedBounds.size.width);
     const CGFloat turnedHeight = fabs(turnedBounds.size.height);
     if(!(turnedWidth > 0) || !(turnedHeight > 0)) return;
-    const CGFloat scale = MIN(parentWidth / turnedWidth,
-                              parentHeight / turnedHeight);
+    CGFloat scaleX = 0;
+    CGFloat scaleY = 0;
+    if(rootlessIPad &&
+            UIDevice.currentDevice.userInterfaceIdiom ==
+                UIUserInterfaceIdiomPad) {
+        scaleX = parentWidth / turnedWidth;
+        scaleY = parentHeight / turnedHeight;
+    } else {
+        const CGFloat scale = MIN(parentWidth / turnedWidth,
+                                  parentHeight / turnedHeight);
+        scaleX = scale;
+        scaleY = scale;
+    }
     const CGPoint localDelta = {
         CGRectGetMidX(viewport) - CGRectGetMidX(bounds),
         CGRectGetMidY(viewport) - CGRectGetMidY(bounds),
@@ -1506,10 +1546,11 @@ void LC32FitRootlessWindowPlacement(UIWindow *window, CALayer *layer) {
         center.x + parentDelta.x,
         center.y + parentDelta.y,
     };
-    if(!(scale > 0) || !isfinite(scale) || !isfinite(targetCenter.x) ||
+    if(!(scaleX > 0) || !(scaleY > 0) || !isfinite(scaleX) ||
+            !isfinite(scaleY) || !isfinite(targetCenter.x) ||
             !isfinite(targetCenter.y)) return;
-    const CGAffineTransform target =
-        CGAffineTransformScale(rotation, scale, scale);
+    const CGAffineTransform target = CGAffineTransformConcat(
+        rotation, CGAffineTransformMakeScale(scaleX, scaleY));
     if(!hasPlacement && CGAffineTransformEqualToTransform(current, target) &&
             CGPointEqualToPoint(center, targetCenter)) return;
     if(!hasPlacement) {
@@ -1622,12 +1663,72 @@ bool LC32FitLegacyDirectWindowLayers(UIWindow *window) {
             window, windowLayer, savedTransform);
         if(rootlessIPadCanvas &&
                 CGRectEqualToRect(windowBounds, CGRectMake(0, 0, 768, 1024))) {
+            Class eaglLayerClass = NSClassFromString(@"CAEAGLLayer");
+            CALayer *landscapeRenderer = nil;
+            if(eaglLayerClass) {
+                unsigned remainingLayers = 1024;
+                for(CALayer *layer in windowLayer.sublayers) {
+                    if(!LC32FindLegacyNestedPortraitRenderer(
+                            layer, eaglLayerClass, CGSizeMake(1024, 768),
+                            true, 0, remainingLayers, landscapeRenderer)) {
+                        landscapeRenderer = nil;
+                        break;
+                    }
+                }
+            }
+            if(landscapeRenderer) {
+                /* A rootless iPad game constructed its UIWindow from the
+                 * virtual 768x1024 UIScreen bounds, then attached a 1024x768
+                 * landscape EAGLView directly. Expand the native window bounds
+                 * without autoresizing children so neither clipping nor
+                 * hit-testing truncates [768..1024]. */
+                using GetAutoresizes = BOOL (*)(id, SEL);
+                using SetAutoresizes = void (*)(id, SEL, BOOL);
+                static GetAutoresizes getAutoresizes =
+                    reinterpret_cast<GetAutoresizes>(
+                        class_getMethodImplementation(
+                            UIView.class, @selector(autoresizesSubviews)));
+                static SetAutoresizes setAutoresizes =
+                    reinterpret_cast<SetAutoresizes>(
+                        class_getMethodImplementation(
+                            UIView.class, @selector(setAutoresizesSubviews:)));
+                const BOOL previousAutoresizes = getAutoresizes
+                    ? getAutoresizes(window, @selector(autoresizesSubviews))
+                    : YES;
+                [CATransaction begin];
+                [CATransaction setDisableActions:YES];
+                if(setAutoresizes && previousAutoresizes) {
+                    setAutoresizes(window, @selector(setAutoresizesSubviews:),
+                                   NO);
+                }
+                LC32NativeSetViewBounds(window, CGRectMake(0, 0, 1024, 768));
+                if(setAutoresizes && previousAutoresizes) {
+                    setAutoresizes(window, @selector(setAutoresizesSubviews:),
+                                   YES);
+                }
+                [CATransaction commit];
+            }
             LC32FitRootlessWindowPlacement(window, windowLayer);
         } else {
             LC32ReconcileRootlessWindowPlacement(window, windowLayer, true);
         }
         return true;
     }
+
+    const bool isAlreadyLandscapeRootlessWindow =
+        (rootlessIPadCanvas &&
+         CGRectEqualToRect(windowBounds, CGRectMake(0, 0, 1024, 768))) ||
+        (rootlessPhoneCanvas &&
+         CGRectEqualToRect(windowBounds, CGRectMake(0, 0, 480, 320)));
+    auto fallbackWindowPlacement = [&]() {
+        LC32RestoreLegacyDirectWindowSublayerTransform(
+            window, windowLayer, savedTransform);
+        if(isAlreadyLandscapeRootlessWindow) {
+            LC32FitRootlessWindowPlacement(window, windowLayer);
+        } else {
+            LC32ReconcileRootlessWindowPlacement(window, windowLayer, true);
+        }
+    };
 
     const CGSize expectedPortraitSize = rootlessIPadCanvas
         ? CGSizeMake(768, 1024) : CGSizeMake(320, 480);
@@ -1639,9 +1740,7 @@ bool LC32FitLegacyDirectWindowLayers(UIWindow *window) {
             if(!LC32FindLegacyNestedPortraitRenderer(layer, eaglLayerClass,
                     expectedPortraitSize, true, 0, remainingLayers,
                     portraitRenderer)) {
-                LC32ReconcileRootlessWindowPlacement(window, windowLayer, true);
-                LC32RestoreLegacyDirectWindowSublayerTransform(
-                    window, windowLayer, savedTransform);
+                fallbackWindowPlacement();
                 return true;
             }
         }
@@ -1664,24 +1763,27 @@ bool LC32FitLegacyDirectWindowLayers(UIWindow *window) {
     if(!portraitRenderer || !LC32TransformNearlyEquals(
             portraitRenderer.affineTransform,
             CGAffineTransformIdentity)) {
-        LC32ReconcileRootlessWindowPlacement(window, windowLayer, true);
-        LC32RestoreLegacyDirectWindowSublayerTransform(
-            window, windowLayer, savedTransform);
+        fallbackWindowPlacement();
         return true;
     }
 
-    const UIInterfaceOrientation orientation =
+    UIInterfaceOrientation orientation =
         rootlessLegacyCanvas ? LC32LegacyTargetOrientation(nativeRoot)
                              : LC32GuestInterfacePolicy().preferredOrientation;
+    if(rootlessIPadCanvas && !UIInterfaceOrientationIsLandscape(orientation)) {
+        const UIInterfaceOrientation sceneOrientation =
+            LC32WindowSceneOrientation(window, CGRectZero);
+        if(UIInterfaceOrientationIsLandscape(sceneOrientation)) {
+            orientation = sceneOrientation;
+        }
+    }
     CGFloat angle;
     if(orientation == UIInterfaceOrientationLandscapeLeft) {
         angle = M_PI_2;
     } else if(orientation == UIInterfaceOrientationLandscapeRight) {
         angle = -M_PI_2;
     } else {
-        LC32ReconcileRootlessWindowPlacement(window, windowLayer, true);
-        LC32RestoreLegacyDirectWindowSublayerTransform(
-            window, windowLayer, savedTransform);
+        fallbackWindowPlacement();
         return true;
     }
 
@@ -1697,13 +1799,26 @@ bool LC32FitLegacyDirectWindowLayers(UIWindow *window) {
 
     const CGSize logicalSize = expectedPortraitSize;
     const CGSize turnedSize = {logicalSize.height, logicalSize.width};
-    const CGFloat scale = MIN(
-        windowBounds.size.width / turnedSize.width,
-        windowBounds.size.height / turnedSize.height);
-    if(!(scale > 0) || !isfinite(scale)) return true;
+    CGFloat scaleX = 0;
+    CGFloat scaleY = 0;
+    if(rootlessIPadCanvas &&
+            UIDevice.currentDevice.userInterfaceIdiom ==
+                UIUserInterfaceIdiomPad) {
+        scaleX = windowBounds.size.width / turnedSize.width;
+        scaleY = windowBounds.size.height / turnedSize.height;
+    } else {
+        const CGFloat scale = MIN(
+            windowBounds.size.width / turnedSize.width,
+            windowBounds.size.height / turnedSize.height);
+        scaleX = scale;
+        scaleY = scale;
+    }
+    if(!(scaleX > 0) || !(scaleY > 0) ||
+            !isfinite(scaleX) || !isfinite(scaleY)) return true;
 
-    CGAffineTransform transform = CGAffineTransformScale(
-        CGAffineTransformMakeRotation(angle), scale, scale);
+    CGAffineTransform transform = CGAffineTransformConcat(
+        CGAffineTransformMakeRotation(angle),
+        CGAffineTransformMakeScale(scaleX, scaleY));
     const CGPoint layerAnchor = windowLayer.anchorPoint;
     const CGPoint anchor = {
         windowBounds.origin.x +
@@ -1974,16 +2089,68 @@ void LC32ScaleLegacyIPadWindow(UIWindow *window) {
     }
     if(!container) return;
 
+    const CGRect sceneBounds = LC32WindowSceneBounds(window);
+    const UIInterfaceOrientation hostOrientation =
+        LC32WindowSceneOrientation(window, sceneBounds);
+    if(UIDevice.currentDevice.userInterfaceIdiom == UIUserInterfaceIdiomPad) {
+        if(LC32NativeLegacyRotationEnabled()) {
+            UIScreen *screen = window.screen ?: UIScreen.mainScreen;
+            const CGRect screenBounds = screen.bounds;
+            if(screenBounds.size.width > 0 && screenBounds.size.height > 0) {
+                const CGRect portraitHostBounds = CGRectMake(
+                    0, 0,
+                    MIN(screenBounds.size.width, screenBounds.size.height),
+                    MAX(screenBounds.size.width, screenBounds.size.height));
+                if(!CGRectEqualToRect(LC32NativeViewBounds(window),
+                        portraitHostBounds)) {
+                    [CATransaction begin];
+                    [CATransaction setDisableActions:YES];
+                    LC32NativeSetViewBounds(window, portraitHostBounds);
+                    LC32NativeSetViewCenter(window, CGPointMake(
+                        CGRectGetMidX(portraitHostBounds),
+                        CGRectGetMidY(portraitHostBounds)));
+                    SEL refresh = sel_registerName("_updateTransformLayer");
+                    if([window respondsToSelector:refresh]) {
+                        ((void (*)(id, SEL))objc_msgSend)(window, refresh);
+                    }
+                    SEL currentSel = sel_registerName("interfaceOrientation");
+                    SEL rotateSel = sel_registerName(
+                        "_updateToInterfaceOrientation:duration:force:");
+                    if([window respondsToSelector:currentSel] &&
+                            [window respondsToSelector:rotateSel]) {
+                        const UIInterfaceOrientation windowOrientation =
+                            ((UIInterfaceOrientation (*)(id, SEL))objc_msgSend)(
+                                window, currentSel);
+                        if(LC32MaskForInterfaceOrientation(windowOrientation)) {
+                            ((void (*)(id, SEL, UIInterfaceOrientation,
+                                NSTimeInterval, BOOL))objc_msgSend)(
+                                window, rotateSel, windowOrientation, 0, YES);
+                        }
+                    }
+                    [CATransaction commit];
+                }
+            }
+        } else if(sceneBounds.size.width > 0 && sceneBounds.size.height > 0) {
+            CGRect targetWindowFrame = sceneBounds;
+            if(UIInterfaceOrientationIsLandscape(hostOrientation) &&
+                    targetWindowFrame.size.width <
+                        targetWindowFrame.size.height) {
+                targetWindowFrame.size = CGSizeMake(
+                    targetWindowFrame.size.height,
+                    targetWindowFrame.size.width);
+            }
+            LC32NativeSetWindowFrame(window, targetWindowFrame);
+        }
+    }
+
     /* A pre-controller guest can construct its UIWindow and root view from
      * the virtual 768x1024 UIScreen bounds before a scene is attached. Keep
-     * those guest-visible bounds intact, but fit the native child canvas to
-     * the settled scene instead of the oversized archived root. */
-    const CGRect sceneBounds = LC32WindowSceneBounds(window);
+     * those guest-visible bounds intact on phone, and fit the native child
+     * canvas to the settled scene. */
     const CGRect viewport = LC32LegacyViewportInView(
         window, container.view);
     [container fitGuestContentForViewport:viewport
-        hostOrientation:LC32WindowSceneOrientation(
-            window, sceneBounds)];
+        hostOrientation:hostOrientation];
 }
 
 bool LC32ObjectUsesGuestClass(id object) {
@@ -2290,6 +2457,13 @@ UIInterfaceOrientationMask LC32SupportedOrientationsForController(
     const Class cls = object_getClass(controller);
     if(!LC32GuestClassHierarchyDefinesSelector(
             cls, @selector(supportedInterfaceOrientations))) {
+        if(cached) {
+            const UIInterfaceOrientationMask cachedMask =
+                (UIInterfaceOrientationMask)cached.unsignedLongLongValue;
+            if(cachedMask && cachedMask != policy.declaredOrientations) {
+                return cachedMask;
+            }
+        }
         return fallbackOrientations();
     }
     using SupportedOrientations =
@@ -2385,6 +2559,9 @@ void LC32ApplyLegacyWindowPolicy(UIWindow *window) {
 
     if(@available(iOS 16.0, *)) {
         [orientationController setNeedsUpdateOfSupportedInterfaceOrientations];
+        if(rootController && rootController != orientationController) {
+            [rootController setNeedsUpdateOfSupportedInterfaceOrientations];
+        }
     }
     [rootController setNeedsStatusBarAppearanceUpdate];
 
@@ -2406,6 +2583,19 @@ void LC32ApplyLegacyWindowPolicy(UIWindow *window) {
         requested = LC32FirstOrientationInMask(geometryOrientations);
         requestedMask = LC32MaskForInterfaceOrientation(requested);
         geometryOrientations = requestedMask;
+    }
+    if(!requestedMask && !policy.hasExplicitOrientationPolicy &&
+            UIDevice.currentDevice.userInterfaceIdiom ==
+                UIUserInterfaceIdiomPad) {
+        const UIInterfaceOrientation deviceOrientation =
+            (UIInterfaceOrientation)UIDevice.currentDevice.orientation;
+        const UIInterfaceOrientationMask deviceMask =
+            LC32MaskForInterfaceOrientation(deviceOrientation);
+        if((deviceMask & geometryOrientations) &&
+                UIInterfaceOrientationIsLandscape(deviceOrientation) &&
+                !UIInterfaceOrientationIsLandscape(current)) {
+            geometryOrientations = deviceMask;
+        }
     }
     if(LC32MaskForInterfaceOrientation(current) & geometryOrientations) {
         return;
@@ -2492,7 +2682,9 @@ void LC32AdoptLegacyRootViewController(UIWindow *window) {
     if(!window || !window.guest_selfOrNull) return;
     UIViewController *existing =
         LC32NativeWindowRootViewController(window);
-    if(existing) {
+    const bool existingIsSyntheticRoot =
+        [existing isKindOfClass:LC32LegacyWindowRootController.class];
+    if(existing && !existingIsSyntheticRoot) {
         if(![existing isKindOfClass:
                 LC32LegacyIPadContainerController.class] &&
                 LC32ObjectUsesGuestClass(existing)) {
@@ -2513,8 +2705,13 @@ void LC32AdoptLegacyRootViewController(UIWindow *window) {
 
     UIViewController *controller = nil;
     for(UIView *subview in [window.subviews reverseObjectEnumerator]) {
-        controller = LC32OwningViewController(subview);
-        if(controller) break;
+        UIViewController *candidate = LC32OwningViewController(subview);
+        if(candidate &&
+                ![candidate isKindOfClass:
+                    LC32LegacyWindowRootController.class]) {
+            controller = candidate;
+            break;
+        }
     }
 
     id delegate = UIApplication.sharedApplication.delegate;
@@ -2526,20 +2723,33 @@ void LC32AdoptLegacyRootViewController(UIWindow *window) {
         };
         for(const char *property : candidateProperties) {
             id candidate = LC32ObjectProperty(delegate, property);
-            if([candidate isKindOfClass:UIViewController.class]) {
+            if([candidate isKindOfClass:UIViewController.class] &&
+                    ![candidate isKindOfClass:
+                        LC32LegacyWindowRootController.class]) {
                 controller = candidate;
                 break;
             }
         }
     }
 
-    if(!controller && LC32InstallLegacyDirectSubviewRoot(window)) {
-        LC32ApplyLegacyWindowPolicy(window);
-        LC32ScaleLegacyIPadWindow(window);
-        return;
+    if(!controller) {
+        if(existingIsSyntheticRoot ||
+                LC32InstallLegacyDirectSubviewRoot(window)) {
+            LC32ApplyLegacyWindowPolicy(window);
+            LC32ScaleLegacyIPadWindow(window);
+            return;
+        }
     }
 
     if(controller) {
+        if(existingIsSyntheticRoot) {
+            LC32RestoreRootlessRendererAutoresizing(window);
+            CALayer *windowLayer = LC32NativeViewLayer(window);
+            if(windowLayer) {
+                LC32ReconcileRootlessWindowPlacement(
+                    window, windowLayer, true);
+            }
+        }
         const bool needsPhoneCanvas =
             LC32WindowNeedsImmediateLegacyPhoneCanvas(window, controller);
         LC32InstallGuestWindowRootViewController(window, controller,
@@ -2550,6 +2760,10 @@ void LC32AdoptLegacyRootViewController(UIWindow *window) {
                 object_getClassName(controller));
     }
     LC32ApplyLegacyWindowPolicy(window);
+    LC32ScaleLegacyIPadWindow(window);
+    if(controller && LC32NativeLegacyRotationEnabled()) {
+        LC32NativeLegacyRotationSyncWindow(window);
+    }
 }
 
 void LC32AdoptLegacyRootViewControllers(void) {
@@ -2707,6 +2921,64 @@ extern "C" UIViewController *LC32NativeLegacyRotationContentController(
     return controller;
 }
 
+extern "C" BOOL LC32NativeLegacyRotationForwardsCallbacks(
+        UIViewController *controller) {
+    if([controller isKindOfClass:LC32LegacyWindowRootController.class]) {
+        return NO;
+    }
+    if([controller isKindOfClass:LC32LegacyIPadContainerController.class]) {
+        const LC32LegacyIPadGeometryMode mode =
+            ((LC32LegacyIPadContainerController *)controller).geometryMode;
+        if(mode == LC32LegacyIPadGeometryModePreservePortraitCanvas ||
+                mode ==
+                    LC32LegacyIPadGeometryModePreservePhonePortraitCanvas) {
+            return NO;
+        }
+    }
+    return YES;
+}
+
+extern "C" BOOL LC32NativeLegacyRotationIsSyntheticRoot(
+        UIViewController *controller) {
+    return [controller isKindOfClass:LC32LegacyWindowRootController.class];
+}
+
+extern "C" UIInterfaceOrientation
+LC32NativeLegacyRotationRequestedOrientation(void) {
+    return (UIInterfaceOrientation)
+        LC32LegacyRequestedOrientation.load(std::memory_order_relaxed);
+}
+
+extern "C" void LC32NativeLegacyRotationDidAcceptOrientation(
+        UIWindow *window, UIViewController *controller,
+        UIInterfaceOrientation orientation) {
+    if(!window || !LC32MaskForInterfaceOrientation(orientation)) return;
+    LC32CacheSettledLegacyOrientation(window, orientation);
+    if(controller) {
+        LC32CacheSettledLegacyOrientation(controller, orientation);
+    }
+    const LC32GuestUIKitPolicy &policy = LC32GuestInterfacePolicy();
+    if(controller && !policy.hasExplicitOrientationPolicy) {
+        const UIInterfaceOrientationMask axisMask =
+            UIInterfaceOrientationIsLandscape(orientation)
+                ? UIInterfaceOrientationMaskLandscape
+                : (UIInterfaceOrientationMaskPortrait |
+                   UIInterfaceOrientationMaskPortraitUpsideDown);
+        objc_setAssociatedObject(controller, LC32LegacyOrientationMaskKey,
+            @(axisMask), OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+    }
+    UIWindowScene *scene = window.windowScene;
+    if(scene) {
+        const UIInterfaceOrientation sceneOrientation =
+            LC32WindowSceneOrientation(window, CGRectZero);
+        if(UIInterfaceOrientationIsLandscape(orientation) !=
+                UIInterfaceOrientationIsLandscape(sceneOrientation)) {
+            LC32ApplyLegacyWindowPolicy(window);
+        }
+    }
+    LC32ScaleLegacyIPadWindow(window);
+}
+
 extern "C" void LC32UIKitDidSetGuestAutoresizingMask(id object) {
     if(!LC32UIKitLegacyCompatibilityEnabled() &&
             !LC32UIKitLegacyIPadCanvasEnabled()) return;
@@ -2734,7 +3006,29 @@ extern "C" void LC32UIKitScheduleLegacyOverlayLayout(
          * object argument. Inspect only the known-valid receiver first. */
         if(![object isKindOfClass:UIView.class]) return;
         if([object isKindOfClass:UIWindow.class]) {
-            LC32PreserveRootlessRendererAutoresizing((UIWindow *)object);
+            UIWindow *targetWindow = (UIWindow *)object;
+            LC32PreserveRootlessRendererAutoresizing(targetWindow);
+            if([addedSubview isKindOfClass:UIView.class] &&
+                    !LC32LegacyContainerForWindow(targetWindow)) {
+                UIViewController *addedController =
+                    LC32OwningViewController((UIView *)addedSubview);
+                if(LC32ObjectUsesGuestClass(addedController) &&
+                        LC32GuestOrientationStartupComplete.load(
+                            std::memory_order_acquire)) {
+                    static const void *lateAdoptKey = &lateAdoptKey;
+                    if(!objc_getAssociatedObject(targetWindow, lateAdoptKey)) {
+                        objc_setAssociatedObject(targetWindow, lateAdoptKey,
+                            @YES, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+                        dispatch_async(dispatch_get_main_queue(), ^{
+                            objc_setAssociatedObject(
+                                targetWindow, lateAdoptKey, nil,
+                                OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+                            LC32AdoptLegacyRootViewController(targetWindow);
+                            LC32ScaleLegacyIPadWindow(targetWindow);
+                        });
+                    }
+                }
+            }
         }
         LC32ScheduleRootlessWindowLayerLayout(
             LC32NativeViewWindow((UIView *)object));
@@ -2807,12 +3101,15 @@ extern "C" bool LC32UIKitGetViewDuringGuestLoad(
 
 - (UIInterfaceOrientationMask)supportedInterfaceOrientations {
     const LC32GuestUIKitPolicy &policy = LC32GuestInterfacePolicy();
-    if(!policy.hasExplicitOrientationPolicy) {
-        const UIInterfaceOrientation requested = (UIInterfaceOrientation)
-            LC32LegacyRequestedOrientation.load(std::memory_order_relaxed);
-        const UIInterfaceOrientationMask requestedMask =
-            LC32MaskForInterfaceOrientation(requested);
-        if(requestedMask) return requestedMask;
+    const UIInterfaceOrientation requested = (UIInterfaceOrientation)
+        LC32LegacyRequestedOrientation.load(std::memory_order_relaxed);
+    const UIInterfaceOrientationMask requestedMask =
+        LC32MaskForInterfaceOrientation(requested);
+    if(requestedMask & policy.declaredOrientations) {
+        return requestedMask;
+    }
+    if(!policy.hasExplicitOrientationPolicy && requestedMask) {
+        return requestedMask;
     }
     return policy.declaredOrientations;
 }
@@ -3051,12 +3348,39 @@ extern "C" bool LC32UIKitGetViewDuringGuestLoad(
     if(!(viewportSize.width > 0) || !(viewportSize.height > 0)) return;
 
     _fittingGuestContent = YES;
+    const UIInterfaceOrientationMask supportedMask =
+        [self supportedInterfaceOrientations];
+    const UIInterfaceOrientation sceneOrientation =
+        orientation != UIInterfaceOrientationUnknown
+            ? orientation
+            : LC32WindowSceneOrientation(self.view.window, CGRectZero);
     UIInterfaceOrientation target = LC32NativeLegacyRotationEnabled()
         ? self.interfaceOrientation
         : LC32LegacyTargetOrientation(_guestContentController);
-    if(!(LC32MaskForInterfaceOrientation(target) &
-            [self supportedInterfaceOrientations])) {
+    if(!(LC32MaskForInterfaceOrientation(target) & supportedMask)) {
         target = LC32LegacyTargetOrientation(_guestContentController);
+    }
+    if(viewportSize.width > viewportSize.height &&
+            !UIInterfaceOrientationIsLandscape(target) &&
+            (supportedMask & UIInterfaceOrientationMaskLandscape)) {
+        /* A landscape container viewport must not transiently drop to portrait
+         * when a text field or scene callback fires before window.interfaceOrientation
+         * catches up with the landscape UIWindowScene. */
+        const UIInterfaceOrientation guestTarget =
+            LC32LegacyTargetOrientation(_guestContentController);
+        if(UIInterfaceOrientationIsLandscape(sceneOrientation) &&
+                (LC32MaskForInterfaceOrientation(sceneOrientation) &
+                    supportedMask)) {
+            target = sceneOrientation;
+        } else if(UIInterfaceOrientationIsLandscape(guestTarget) &&
+                (LC32MaskForInterfaceOrientation(guestTarget) &
+                    supportedMask)) {
+            target = guestTarget;
+        } else if(supportedMask & UIInterfaceOrientationMaskLandscapeRight) {
+            target = UIInterfaceOrientationLandscapeRight;
+        } else {
+            target = UIInterfaceOrientationLandscapeLeft;
+        }
     }
     CGRect canonicalBounds = _canonicalGuestBounds;
     if(!(canonicalBounds.size.width > 0) ||
@@ -3126,15 +3450,29 @@ extern "C" bool LC32UIKitGetViewDuringGuestLoad(
         CGRectMake(0, 0, canvasSize.width, canvasSize.height), rotation);
     const CGFloat transformedWidth = fabs(transformedBounds.size.width);
     const CGFloat transformedHeight = fabs(transformedBounds.size.height);
-    CGFloat scale = transformedWidth > 0 && transformedHeight > 0
-        ? MIN(viewportSize.width / transformedWidth,
-              viewportSize.height / transformedHeight)
-        : 0;
-    if(_geometryMode ==
-            LC32LegacyIPadGeometryModePreservePhoneLandscapeCanvas) {
-        scale = MIN((CGFloat)1, scale);
+    CGFloat scaleX = 0;
+    CGFloat scaleY = 0;
+    if(transformedWidth > 0 && transformedHeight > 0) {
+        const CGFloat rawScaleX = viewportSize.width / transformedWidth;
+        const CGFloat rawScaleY = viewportSize.height / transformedHeight;
+        const bool stretchFullIPadScreen =
+            UIDevice.currentDevice.userInterfaceIdiom ==
+                UIUserInterfaceIdiomPad &&
+            !LC32GeometryModePreservesPhoneCanvas(_geometryMode);
+        if(stretchFullIPadScreen) {
+            scaleX = rawScaleX;
+            scaleY = rawScaleY;
+        } else {
+            CGFloat uniformScale = MIN(rawScaleX, rawScaleY);
+            if(_geometryMode ==
+                    LC32LegacyIPadGeometryModePreservePhoneLandscapeCanvas) {
+                uniformScale = MIN((CGFloat)1, uniformScale);
+            }
+            scaleX = uniformScale;
+            scaleY = uniformScale;
+        }
     }
-    if(scale > 0 && isfinite(scale)) {
+    if(scaleX > 0 && scaleY > 0 && isfinite(scaleX) && isfinite(scaleY)) {
         const CGRect desiredContentBounds = CGRectMake(
             canonicalBounds.origin.x, canonicalBounds.origin.y,
             desiredContentSize.width, desiredContentSize.height);
@@ -3146,7 +3484,8 @@ extern "C" bool LC32UIKitGetViewDuringGuestLoad(
             0, 0, canvasSize.width, canvasSize.height);
         canvasView.center = CGPointMake(
             CGRectGetMidX(viewport), CGRectGetMidY(viewport));
-        canvasView.transform = CGAffineTransformScale(rotation, scale, scale);
+        canvasView.transform = CGAffineTransformConcat(
+            rotation, CGAffineTransformMakeScale(scaleX, scaleY));
 
         /* Use UIView's native implementations so a mirrored guest subclass
          * cannot turn a host geometry callback into a nested guest call. Keep
@@ -3360,18 +3699,41 @@ extern "C" u32 LC32UIKitHandleLegacyStatusBarOrientation(
     /* Early game engines can keep the native main thread inside their guest
      * loop indefinitely. Refit synchronously while this legacy setter is
      * already executing on that thread; queuing the only refit would leave
-     * the old portrait placement in force forever. Scaling itself does not
-     * enter guest code. */
+     * the old portrait placement in force forever. Suppress guest policy
+     * queries so neither scene-policy updates nor window scaling re-enters
+     * ARM32 code while this outgoing call is on the JIT stack. */
     if(pthread_main_np()) {
+        const bool previousSuppress = LC32SuppressGuestOrientationQuery;
+        LC32SuppressGuestOrientationQuery = true;
+        auto syncWindow = ^(UIWindow *window) {
+            if(!window || !window.guest_selfOrNull) return;
+            LC32ApplyLegacyWindowPolicy(window);
+            if(LC32NativeLegacyRotationEnabled()) {
+                UIViewController *nativeRoot =
+                    LC32NativeWindowRootViewController(window);
+                SEL rotateSel = sel_registerName(
+                    "_updateToInterfaceOrientation:duration:force:");
+                if(nativeRoot &&
+                        !LC32NativeLegacyRotationForwardsCallbacks(
+                            nativeRoot) &&
+                        [window respondsToSelector:rotateSel]) {
+                    ((void (*)(id, SEL, UIInterfaceOrientation,
+                        NSTimeInterval, BOOL))objc_msgSend)(
+                        window, rotateSel, orientation, 0, YES);
+                }
+            }
+            LC32ScaleLegacyIPadWindow(window);
+        };
         UIApplication *application = UIApplication.sharedApplication;
         UIWindow *keyWindow = application.keyWindow;
-        if(keyWindow) LC32ScaleLegacyIPadWindow(keyWindow);
+        if(keyWindow) syncWindow(keyWindow);
         for(UIScene *scene in application.connectedScenes) {
             if(![scene isKindOfClass:UIWindowScene.class]) continue;
             for(UIWindow *window in ((UIWindowScene *)scene).windows) {
-                if(window != keyWindow) LC32ScaleLegacyIPadWindow(window);
+                if(window != keyWindow) syncWindow(window);
             }
         }
+        LC32SuppressGuestOrientationQuery = previousSuppress;
     }
 
     /* Avoid entering guest shouldAutorotate... while its outgoing direct
@@ -3544,13 +3906,19 @@ extern "C" u32 LC32UIKitGetLegacyStatusBarOrientation(void) {
 }
 
 + (void)lc32_applicationDidBecomeActive:(NSNotification *)notification {
-    if(!LC32UIKitLegacyCompatibilityEnabled()) return;
+    if(!LC32UIKitLegacyCompatibilityEnabled() &&
+            !LC32UIKitLegacyIPadCanvasEnabled()) return;
     UIApplication *application =
         [notification.object isKindOfClass:UIApplication.class]
             ? (UIApplication *)notification.object
             : UIApplication.sharedApplication;
     dispatch_async(dispatch_get_main_queue(), ^{
-        LC32AdoptLegacyPhoneCanvases(application);
+        if(LC32UIKitLegacyCompatibilityEnabled()) {
+            LC32AdoptLegacyPhoneCanvases(application);
+        }
+        if(LC32UIKitLegacyIPadCanvasEnabled()) {
+            LC32AdoptLegacyRootViewControllers();
+        }
     });
 }
 
@@ -4022,7 +4390,10 @@ u32 LC32_UIKit_GetWindowRootViewController(
     UIViewController *controller;
 #if LC32_UIKIT_COMPATIBILITY
     if(LC32UIKitLegacyCompatibilityEnabled() ||
-            LC32LegacyContainerForWindow(window)) {
+            LC32UIKitLegacyIPadCanvasEnabled() ||
+            LC32LegacyContainerForWindow(window) ||
+            [LC32NativeWindowRootViewController(window)
+                isKindOfClass:LC32LegacyWindowRootController.class]) {
         NSNumber *legacyDirectRootState = objc_getAssociatedObject(
             window, LC32HideLegacyDirectGuestWindowRootKey);
         if(legacyDirectRootState.boolValue) return 0;

@@ -82,11 +82,21 @@ static void ReclaimRetiredMemoryBackingsLocked() {
         bool safe = true;
         for (const GuestVmEpochParticipant *participant :
                 guestVmEpochParticipants) {
-            if (participant != nullptr &&
-                    participant->activeDepth != 0 &&
-                    participant->epoch <
-                        iterator->retirementEpoch) {
-                safe = false;
+            if (participant == nullptr) {
+                continue;
+            }
+            for (const GuestVmEpochFrame *frame =
+                    participant->topFrame;
+                    frame != nullptr;
+                    frame = frame->previous) {
+                if (frame->quiescenceDepth == 0 &&
+                        frame->epoch <
+                            iterator->retirementEpoch) {
+                    safe = false;
+                    break;
+                }
+            }
+            if (!safe) {
                 break;
             }
         }
@@ -111,6 +121,18 @@ static void ReclaimRetiredMemoryBackingsLocked() {
     }
 }
 
+GuestVmEpochParticipant *CurrentGuestVmEpochParticipant() {
+    if (nativeGuestRuntime != nullptr) {
+        return &nativeGuestRuntime->vmEpochParticipant;
+    }
+    if (threadHandle.jit != nullptr &&
+            sharedHandle.cb != nullptr &&
+            threadHandle.cb == sharedHandle.cb) {
+        return &mainGuestVmParticipant;
+    }
+    return nullptr;
+}
+
 void RegisterGuestVmEpochParticipant(
         GuestVmEpochParticipant *participant) {
     if (participant == nullptr) {
@@ -122,8 +144,7 @@ void RegisterGuestVmEpochParticipant(
         return;
     }
     participant->registered = true;
-    participant->epoch = guestVmEpoch;
-    participant->activeDepth = 0;
+    participant->topFrame = nullptr;
     guestVmEpochParticipants.push_back(
         participant);
 }
@@ -138,7 +159,7 @@ void UnregisterGuestVmEpochParticipant(
     if (!participant->registered) {
         return;
     }
-    assert(participant->activeDepth == 0);
+    assert(participant->topFrame == nullptr);
     guestVmEpochParticipants.erase(std::remove(
         guestVmEpochParticipants.begin(),
         guestVmEpochParticipants.end(),
@@ -169,9 +190,10 @@ GuestVmEpochGuard::GuestVmEpochGuard(
     }
     std::lock_guard<std::mutex> lock(guestVmEpochMutex);
     assert(participant->registered);
-    if (participant->activeDepth++ == 0) {
-        participant->epoch = guestVmEpoch;
-    }
+    frame.previous = participant->topFrame;
+    frame.epoch = guestVmEpoch;
+    frame.quiescenceDepth = 0;
+    participant->topFrame = &frame;
 }
 
 GuestVmEpochGuard::~GuestVmEpochGuard() {
@@ -179,10 +201,49 @@ GuestVmEpochGuard::~GuestVmEpochGuard() {
         return;
     }
     std::lock_guard<std::mutex> lock(guestVmEpochMutex);
-    assert(participant->activeDepth != 0);
-    if (--participant->activeDepth == 0) {
+    assert(participant->topFrame == &frame);
+    assert(frame.quiescenceDepth == 0);
+    participant->topFrame = frame.previous;
+    ReclaimRetiredMemoryBackingsLocked();
+}
+
+GuestVmEpochFrame *GuestVmEpochQuiescenceBegin(
+        GuestVmEpochParticipant *participant) {
+    if (participant == nullptr) {
+        return nullptr;
+    }
+    std::lock_guard<std::mutex> lock(guestVmEpochMutex);
+    if (!participant->registered ||
+            participant->topFrame == nullptr) {
+        return nullptr;
+    }
+    GuestVmEpochFrame *top = participant->topFrame;
+    if (top->quiescenceDepth++ == 0) {
         ReclaimRetiredMemoryBackingsLocked();
     }
+    return top;
+}
+
+void GuestVmEpochQuiescenceEnd(
+        GuestVmEpochParticipant *participant,
+        GuestVmEpochFrame *frame) {
+    if (participant == nullptr || frame == nullptr) {
+        return;
+    }
+    std::lock_guard<std::mutex> lock(guestVmEpochMutex);
+    assert(participant->registered);
+    assert(frame->quiescenceDepth != 0);
+    if (--frame->quiescenceDepth == 0) {
+        frame->epoch = guestVmEpoch;
+    }
+}
+
+GuestVmEpochQuiescenceScope::GuestVmEpochQuiescenceScope()
+    : participant(CurrentGuestVmEpochParticipant()),
+      frame(GuestVmEpochQuiescenceBegin(participant)) {}
+
+GuestVmEpochQuiescenceScope::~GuestVmEpochQuiescenceScope() {
+    GuestVmEpochQuiescenceEnd(participant, frame);
 }
 
 /*
